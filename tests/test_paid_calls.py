@@ -35,9 +35,51 @@ def test_warmup_on_only_when_asked(monkeypatch, how):
     assert M._warmup_enabled() is True
 
 
-def test_main_starts_the_warmup_only_behind_the_switch():
+class FakeResp:
+    status_code = 200
+    text = ""
+
+    def json(self):
+        return {"choices": [{"message": {"content": "hi"}}], "usage": {}}
+
+
+class FakeClient:
+    """Records every request a probe or warm-up would send; nothing reaches a network."""
+    def __init__(self):
+        self.posts = []
+
+    async def post(self, url, json=None, headers=None, timeout=None, **k):
+        self.posts.append((url, (json or {}).get("model", "")))
+        return FakeResp()
+
+
+def _warm(monkeypatch, config, env=None):
+    monkeypatch.setattr(M, "CONFIG", config)
+    if env:
+        monkeypatch.setenv("CCA_WARMUP", env)
+    client = FakeClient()
+
+    async def run():
+        task = M._start_warmup(client)
+        if task:
+            await task
+        return task
+    return asyncio.run(run()), client
+
+
+def test_startup_sends_no_warmup_by_default(monkeypatch):
+    task, client = _warm(monkeypatch, {"api_key": "k", "endpoint": "https://x.example", "deployment": "d"})
+    assert task is None and client.posts == []
+
+
+def test_startup_sends_one_warmup_when_asked(monkeypatch):
+    task, client = _warm(monkeypatch, {"api_key": "k", "endpoint": "https://x.example", "deployment": "d"}, env="1")
+    assert task is not None and len(client.posts) == 1
+
+
+def test_main_uses_the_warmup_seam():
     src = inspect.getsource(M.main)
-    assert "if _warmup_enabled():" in src and src.index("if _warmup_enabled():") < src.index("asyncio.create_task(_warmup())")
+    assert "_start_warmup(client)" in src and "create_task(_warmup())" not in src
 
 
 # ── note 3: no automatic second paid call on a 429 ──
@@ -55,6 +97,26 @@ def test_a_429_is_returned_not_retried_on_another_paid_model(monkeypatch):
     monkeypatch.setattr(M, "call_llm", _fake_llm(calls))
     resp, _, _ = asyncio.run(M.chat(None, "hi", cached_history=[]))
     assert calls == [None] and "Rate Limit hit" in resp
+
+
+def test_the_env_names_a_fallback_too(monkeypatch):
+    calls = []
+    monkeypatch.setattr(M, "call_llm", _fake_llm(calls))
+    monkeypatch.setenv("CCA_RATE_LIMIT_FALLBACK", "Env-Model")
+    asyncio.run(M.chat(None, "hi", cached_history=[]))
+    assert calls == [None, "Env-Model"]
+
+
+def test_an_explicit_model_override_is_never_followed_by_a_fallback(monkeypatch):
+    calls = []
+
+    async def call_llm(client, messages, progress_token, model_override=None, model_type_override=None):
+        calls.append(model_override)
+        return "Rate Limit hit, please wait", {}, 0
+    monkeypatch.setattr(M, "call_llm", call_llm)
+    monkeypatch.setattr(M, "CONFIG", {"rate_limit_fallback": "Some-Model"})
+    asyncio.run(M.chat(None, "hi", model_override="Chosen", cached_history=[]))
+    assert calls == ["Chosen"]
 
 
 def test_a_named_fallback_is_used_only_when_configured(monkeypatch):
@@ -90,18 +152,78 @@ def test_scan_probes_only_with_probe_true(monkeypatch):
     assert len(probes) >= len(M.AZURE_SERVERLESS)
 
 
-def test_the_scan_tool_passes_probe_through():
-    assert '"probe": {"type": "boolean", "default": False}' in inspect.getsource(M) and \
-        'probe=bool(args.get("probe", False))' in inspect.getsource(M._run_tool)
+@pytest.mark.parametrize("value,probes", [(None, False), (False, False), ("false", False), ("0", False), (1, False),
+                                          ("true", False), (True, True)])
+def test_the_scan_tool_probes_only_on_a_real_true(monkeypatch, value, probes):
+    seen = []
+    _scan_stubs(monkeypatch, seen)
+    monkeypatch.setattr(M, "_write_response", lambda *a, **k: asyncio.sleep(0))
+    args = {} if value is None else {"probe": value}
+    asyncio.run(M._run_tool(None, 1, "scan", args, None))
+    assert bool(seen) is probes, (value, len(seen))
+
+
+# ── models: listing calls nothing; test=true (a real true) probes ──
+def _models_cfg(monkeypatch):
+    monkeypatch.setattr(M, "CONFIG", {"api_key": "k", "endpoint": "https://x.example", "do_api_key": "d",
+                                      "aws_access_key": "a", "aws_secret_key": "s"})
+
+
+@pytest.mark.parametrize("value", [None, False, "false", "true", 1])
+def test_models_calls_no_model_unless_test_is_a_real_true(monkeypatch, value):
+    _models_cfg(monkeypatch)
+    probes = []
+
+    async def fake_test(client, name, mtype, *a, **k):
+        probes.append(name)
+        return "ok", {}, 1
+    monkeypatch.setattr(M, "_test_model", fake_test)
+    args = {} if value is None else {"test": value}
+    asyncio.run(M._handle_models(None, args, None))
+    assert probes == []
+
+
+def test_models_probes_on_a_real_true_and_never_sends_claude_off_foundry(monkeypatch):
+    _models_cfg(monkeypatch)
+    sent_bedrock = []
+
+    async def fake_bedrock(client, messages, token, name, *a, **k):
+        sent_bedrock.append(name)
+        return "ok", {}, 1
+    monkeypatch.setattr(M, "call_bedrock", fake_bedrock)
+    client = FakeClient()
+    asyncio.run(M._handle_models(client, {"test": True}, None))
+    do_models = [mdl for url, mdl in client.posts if "do-ai.run" in url]
+    assert client.posts and do_models                                   # it did probe
+    assert not [mdl for mdl in do_models if M._is_claude(mdl)]          # no anthropic-claude-* to DigitalOcean
+    assert sent_bedrock and not [n for n in sent_bedrock if M._is_claude(n)]   # no Claude to Bedrock
+
+
+def test_scan_probe_true_never_sends_claude_off_foundry(monkeypatch):
+    monkeypatch.setattr(M, "CONFIG", {"api_key": "k", "endpoint": "https://x.example", "do_api_key": "d",
+                                      "aws_access_key": "a", "aws_secret_key": "s"})
+    monkeypatch.setattr(M, "_get_all_azure_endpoints", lambda: [{"endpoint": "https://x.example", "api_key": "k"}])
+    monkeypatch.setattr(M, "_cli_available", lambda name: False)
+    sent_bedrock = []
+
+    async def fake_bedrock(client, messages, token, name, *a, **k):
+        sent_bedrock.append(name)
+        return "ok", {}, 1
+    monkeypatch.setattr(M, "call_bedrock", fake_bedrock)
+    client = FakeClient()
+    asyncio.run(M._handle_scan(client, None, probe=True))
+    assert not [mdl for url, mdl in client.posts if "do-ai.run" in url and M._is_claude(mdl)]
+    assert sent_bedrock and not [n for n in sent_bedrock if M._is_claude(n)]
 
 
 # ── note 4: Claude is never probed off Foundry ──
+@pytest.mark.parametrize("name", ["claude-opus-4.6", "anthropic-claude-opus-4.6", "anthropic-claude-haiku-4.5"])
 @pytest.mark.parametrize("mtype", ["bedrock", "digitalocean", "puter"])
-def test_claude_is_never_probed_off_foundry(monkeypatch, mtype):
+def test_claude_is_never_probed_off_foundry(monkeypatch, mtype, name):
     async def boom(*a, **k):
         raise AssertionError("a vendor was called")
     monkeypatch.setattr(M, "call_bedrock", boom)
-    resp, _, _ = asyncio.run(M._test_model(None, "claude-opus-4.6", mtype))
+    resp, _, _ = asyncio.run(M._test_model(FakeClient(), name, mtype))
     assert resp.startswith("Skipped: Claude runs on Foundry only")
 
 
@@ -109,7 +231,7 @@ def test_claude_is_never_probed_off_foundry(monkeypatch, mtype):
 MSGS = [{"role": "user", "content": "hi"}]
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "openai", "digitalocean"])
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "digitalocean", "google", "puter"])
 def test_the_azure_key_is_never_sent_to_another_vendor(provider):
     with pytest.raises(L.LLMStreamError):
         L._build_request(provider, "m", MSGS, None, {"api_key": "AZURE-KEY"})
@@ -126,3 +248,24 @@ def test_each_vendor_uses_its_own_key(provider, own):
 def test_the_gemini_key_is_a_header_not_a_query_parameter():
     url, headers, _ = L._build_request("google", "gemini-x", MSGS, None, {"google_api_key": "G-KEY"})
     assert "G-KEY" not in url and "key=" not in url and headers.get("x-goog-api-key") == "G-KEY"
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "digitalocean"])
+def test_llm_api_key_is_the_fallback_not_api_key(provider):
+    url, headers, _ = L._build_request(provider, "m", MSGS, None, {"api_key": "AZURE-KEY", "llm_api_key": "LLM-KEY"})
+    assert "AZURE-KEY" not in str(headers) and "LLM-KEY" in str(headers)
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "digitalocean", "google"])
+def test_the_merged_default_config_never_leaks_the_azure_key(monkeypatch, tmp_path, provider):
+    # the real entry path: ~/.config/cloud-chat-assistant + speech-to-cli merged by _load_default_config
+    import json
+    (tmp_path / ".config/cloud-chat-assistant").mkdir(parents=True)
+    (tmp_path / ".config/speech-to-cli").mkdir(parents=True)
+    (tmp_path / ".config/cloud-chat-assistant/config.json").write_text(json.dumps({"api_key": "AZURE-KEY"}))
+    (tmp_path / ".config/speech-to-cli/config.json").write_text(json.dumps({"llm_provider": "local"}))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = L._cfg(None)
+    assert cfg.get("api_key") == "AZURE-KEY"   # the merge really carries it (positive control)
+    with pytest.raises(L.LLMStreamError):
+        L._build_request(provider, "m", MSGS, None, cfg)

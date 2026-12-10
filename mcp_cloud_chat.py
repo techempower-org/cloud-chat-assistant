@@ -1606,7 +1606,7 @@ async def _run_tool(client, req_id, tool_name, args, progress_token):
         await _write_response(_result(req_id, res))
 
     elif tool_name == "scan":
-        res = await _handle_scan(client, progress_token, probe=bool(args.get("probe", False)))
+        res = await _handle_scan(client, progress_token, probe=args.get("probe") is True)   # only a real true (r1.1)
         await _write_response(_result(req_id, res))
 
     else:
@@ -1718,7 +1718,7 @@ def _handle_configure(args):
 
 
 async def _handle_models(client, args, progress_token):
-    do_test = args.get("test", False)
+    do_test = args.get("test") is True   # a billed probe per model only on a real true; "false" is truthy (r1.1)
     api_key = CONFIG.get("api_key", "")
     endpoint = CONFIG.get("endpoint", "")
     if not api_key or not endpoint: return "Error: api_key and endpoint required."
@@ -1820,6 +1820,27 @@ def _opt_in(config_key, env_key):
     if CONFIG.get(config_key) is True:
         return True
     return os.environ.get(env_key, "").strip().lower() in ("1", "true", "yes")
+
+
+def _start_warmup(client):
+    """Schedule the 1-token warm-up completion, only when the operator opted in (note 1). Returns the task or None."""
+    if not _warmup_enabled():
+        return None
+    api_key, endpoint = CONFIG.get("api_key", ""), CONFIG.get("endpoint", "")
+    if not (api_key and endpoint):
+        return None
+
+    async def _warmup():
+        try:
+            await client.post(
+                f"{endpoint}/openai/deployments/{CONFIG.get('deployment', '')}/chat/completions?api-version=2024-12-01-preview",
+                json={"messages": [{"role": "user", "content": "warmup"}], "max_completion_tokens": 1},
+                headers={"api-key": api_key},
+                timeout=10.0,
+            )
+        except Exception:
+            pass
+    return asyncio.create_task(_warmup())
 
 
 def _warmup_enabled():
@@ -2152,22 +2173,7 @@ async def main():
     timeout = httpx.Timeout(60.0, connect=10.0)
 
     async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
-        # Pre-warm TLS connection to Azure in background (don't block MCP handshake)
-        async def _warmup():
-            api_key = CONFIG.get("api_key", "")
-            endpoint = CONFIG.get("endpoint", "")
-            if api_key and endpoint:
-                try:
-                    await client.post(
-                        f"{endpoint}/openai/deployments/{CONFIG.get('deployment', '')}/chat/completions?api-version=2024-12-01-preview",
-                        json={"messages": [{"role": "user", "content": "warmup"}], "max_completion_tokens": 1},
-                        headers={"api-key": api_key},
-                        timeout=10.0,
-                    )
-                except Exception:
-                    pass
-        if _warmup_enabled():   # off by default: a billed call per server start (note 1)
-            asyncio.create_task(_warmup())
+        _start_warmup(client)   # off unless asked: a billed call per server start (note 1)
 
         while True:
             line = await reader.readline()
