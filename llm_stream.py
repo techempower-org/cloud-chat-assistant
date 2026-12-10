@@ -253,8 +253,10 @@ def _build_request(provider: str, model: str, messages: list[dict],
     sp, msgs = _prepare_messages(messages, system_prompt)
     mt = cfg.get("max_tokens", 1024)
 
+    # A provider never borrows the shared `api_key`: in the merged speech-to-cli config that is the Azure Foundry key
+    # (BACKENDS.md note 5, the class 30ff926 fixed for `local`). Each uses its own key, else llm_api_key.
     if provider == "anthropic":
-        key = cfg.get("api_key") or cfg.get("llm_api_key", "")
+        key = cfg.get("anthropic_api_key") or cfg.get("llm_api_key", "")
         if not key: raise LLMStreamError(provider, "No API key configured")
         body: dict[str, Any] = {"model": model, "max_tokens": mt, "messages": msgs, "stream": True}
         if sp: body["system"] = sp
@@ -263,7 +265,7 @@ def _build_request(provider: str, model: str, messages: list[dict],
                 body)
 
     if provider == "openai":
-        key = cfg.get("api_key") or cfg.get("llm_api_key", "")
+        key = cfg.get("openai_api_key") or cfg.get("llm_api_key", "")
         if not key: raise LLMStreamError(provider, "No API key configured")
         return ("https://api.openai.com/v1/chat/completions",
                 {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -303,7 +305,7 @@ def _build_request(provider: str, model: str, messages: list[dict],
         return url, {"api-key": ak, "Content-Type": "application/json"}, body
 
     if provider == "digitalocean":
-        key = cfg.get("do_api_key") or cfg.get("api_key") or cfg.get("llm_api_key", "")
+        key = cfg.get("do_api_key") or cfg.get("llm_api_key", "")
         if not key: raise LLMStreamError(provider, "No DigitalOcean API key configured")
         return ("https://inference.do-ai.run/v1/chat/completions",
                 {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -316,8 +318,9 @@ def _build_request(provider: str, model: str, messages: list[dict],
                       "parts": [{"text": m["content"]}]} for m in msgs]
         body = {"contents": contents}
         if sp: body["system_instruction"] = {"parts": [{"text": sp}]}
-        return (f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={gk}",
-                {"Content-Type": "application/json"}, body)
+        # the key goes in a header, never the URL, where proxies and access logs keep it (note 6)
+        return (f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse",
+                {"Content-Type": "application/json", "x-goog-api-key": gk}, body)
 
     if provider == "puter":
         key = cfg.get("puter_api_key") or cfg.get("puter_auth_token") or cfg.get("llm_api_key", "")

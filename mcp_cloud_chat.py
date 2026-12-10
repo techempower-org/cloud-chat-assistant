@@ -1161,9 +1161,9 @@ async def chat(client, user_message, progress_token=None, model_override=None, m
 
     response, usage, latency = await call_llm(client, messages, progress_token, model_override, model_type_override)
 
-    # Automatic Fallback Logic for Rate Limits (429)
-    if "Rate Limit hit" in response and not model_override:
-        fallback_model = "Meta-Llama-3.1-405B-Instruct"
+    # Rate-limit fallback (429): a second paid call only when the operator named a fallback model (note 3)
+    fallback_model = _rate_limit_fallback()
+    if "Rate Limit hit" in response and not model_override and fallback_model:
         if progress_token:
             await _send_progress(progress_token, 0.2, f"Primary model resting. Summoning {fallback_model}...")
         
@@ -1470,8 +1470,8 @@ TOOLS = [
     },
     {
         "name": "scan",
-        "description": "Scan all models and show availability matrix with deployed/available status and latency.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Scan all models and show availability. Lists what the CLIs discover; with probe=true it also sends one short billed request to every catalogued model and shows status and latency.",
+        "inputSchema": {"type": "object", "properties": {"probe": {"type": "boolean", "default": False}}},
     },
 ]
 
@@ -1606,7 +1606,7 @@ async def _run_tool(client, req_id, tool_name, args, progress_token):
         await _write_response(_result(req_id, res))
 
     elif tool_name == "scan":
-        res = await _handle_scan(client, progress_token)
+        res = await _handle_scan(client, progress_token, probe=bool(args.get("probe", False)))
         await _write_response(_result(req_id, res))
 
     else:
@@ -1815,7 +1815,32 @@ async def _handle_models(client, args, progress_token):
     return "\n".join(lines)
 
 
+def _opt_in(config_key, env_key):
+    """True only when the operator turned it on: config `config_key` true, or env `env_key` set to 1/true/yes."""
+    if CONFIG.get(config_key) is True:
+        return True
+    return os.environ.get(env_key, "").strip().lower() in ("1", "true", "yes")
+
+
+def _warmup_enabled():
+    """The startup warm-up is a billed 1-token completion on every server start (BACKENDS.md note 1): off unless asked."""
+    return _opt_in("warmup", "CCA_WARMUP")
+
+
+def _rate_limit_fallback():
+    """The model to retry on after a 429, or None. A second paid call is never automatic (note 3): config
+    `rate_limit_fallback` or env CCA_RATE_LIMIT_FALLBACK names it."""
+    v = CONFIG.get("rate_limit_fallback") or os.environ.get("CCA_RATE_LIMIT_FALLBACK", "")
+    return v.strip() or None if isinstance(v, str) else None
+
+
+# probes never send Claude anywhere but Foundry (note 4): these probe paths call the vendor directly
+_NO_CLAUDE_PROBE = ("bedrock", "digitalocean", "puter")
+
+
 async def _test_model(client, name, mtype, endpoint_override=None, api_key_override=None):
+    if mtype in _NO_CLAUDE_PROBE and _is_claude(name):
+        return "Skipped: Claude runs on Foundry only", {}, 0
     try:
         if mtype == "bedrock":
             messages = [{"role": "user", "content": "hi"}]
@@ -1872,7 +1897,7 @@ async def _test_model(client, name, mtype, endpoint_override=None, api_key_overr
         return f"Error: {e}", {}, 0
 
 
-async def _handle_scan(client, progress_token):
+async def _handle_scan(client, progress_token, probe=False):
     """Scan all models across all configured Azure endpoints and other providers.
 
     Uses CLI tools (az, aws, gcloud) for dynamic discovery when available,
@@ -1959,6 +1984,16 @@ async def _handle_scan(client, progress_token):
 
     if progress_token:
         await _send_progress(progress_token, 0.1, "Testing models...")
+
+    # Without probe=true nothing is called: discovery above uses free listing CLIs only (BACKENDS.md note 2)
+    if not probe:
+        return "\n".join(cli_info + [
+            f"Discovered {len(all_deployed)} deployed Azure model(s); catalogue: {len(AZURE_SERVERLESS)} serverless"
+            + (f", {len(GOOGLE_MODELS)} Google" if has_google else "")
+            + (f", {len(BEDROCK_MODELS)} Bedrock" if has_aws else "")
+            + (f", {len(DO_MODELS)} DigitalOcean" if has_do else "") + ".",
+            "Probes off: no model was called. scan(probe=true) sends one short billed request per catalogued model.",
+        ])
 
     # ── Build test tasks ──
     all_tests = []
@@ -2131,7 +2166,8 @@ async def main():
                     )
                 except Exception:
                     pass
-        asyncio.create_task(_warmup())
+        if _warmup_enabled():   # off by default: a billed call per server start (note 1)
+            asyncio.create_task(_warmup())
 
         while True:
             line = await reader.readline()
