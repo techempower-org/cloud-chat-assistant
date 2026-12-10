@@ -269,3 +269,32 @@ def test_the_merged_default_config_never_leaks_the_azure_key(monkeypatch, tmp_pa
     assert cfg.get("api_key") == "AZURE-KEY"   # the merge really carries it (positive control)
     with pytest.raises(L.LLMStreamError):
         L._build_request(provider, "m", MSGS, None, cfg)
+
+
+# ── CodeRabbit on #5 ─────────────────────────────────────────────────────────────────────────────────────────────────
+def test_the_fallback_takes_its_own_provider_route(monkeypatch):
+    seen = []
+
+    async def call_llm(client, messages, progress_token, model_override=None, model_type_override=None):
+        seen.append((model_override, model_type_override))
+        return ("Rate Limit hit", {}, 0) if model_override is None else ("ok", {}, 1)
+    monkeypatch.setattr(M, "call_llm", call_llm)
+    do_model = next(x for x in M.DO_MODELS if not M._is_claude(x))
+    monkeypatch.setattr(M, "CONFIG", {"rate_limit_fallback": do_model})
+    asyncio.run(M.chat(None, "hi", cached_history=[]))
+    assert seen[1] == (do_model, "digitalocean")
+
+
+def test_a_skipped_claude_probe_is_not_reported_as_working(monkeypatch):
+    monkeypatch.setattr(M, "CONFIG", {"api_key": "k", "endpoint": "https://x.example", "do_api_key": "d"})
+    out = asyncio.run(M._handle_models(FakeClient(), {"test": True}, None))
+    claude = next(x for x in M.DO_MODELS if M._is_claude(x))
+    line = next(ln for ln in out.splitlines() if ln.strip().startswith(claude + ":"))
+    assert "skipped" in line and "✓" not in line
+
+
+def test_the_default_scan_lists_names_without_probing(monkeypatch):
+    probes = []
+    _scan_stubs(monkeypatch, probes)
+    out = asyncio.run(M._handle_scan(None, None))
+    assert probes == [] and M.AZURE_SERVERLESS[0] in out
