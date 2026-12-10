@@ -1161,13 +1161,14 @@ async def chat(client, user_message, progress_token=None, model_override=None, m
 
     response, usage, latency = await call_llm(client, messages, progress_token, model_override, model_type_override)
 
-    # Automatic Fallback Logic for Rate Limits (429)
-    if "Rate Limit hit" in response and not model_override:
-        fallback_model = "Meta-Llama-3.1-405B-Instruct"
+    # Rate-limit fallback (429): a second paid call only when the operator named a fallback model (note 3)
+    fallback_model = _rate_limit_fallback()
+    if "Rate Limit hit" in response and not model_override and fallback_model:
         if progress_token:
             await _send_progress(progress_token, 0.2, f"Primary model resting. Summoning {fallback_model}...")
         
-        fb_response, fb_usage, fb_latency = await call_llm(client, messages, progress_token, fallback_model, "serverless")
+        fb_response, fb_usage, fb_latency = await call_llm(client, messages, progress_token, fallback_model,
+                                                           _detect_model_type(fallback_model))   # its own route
         
         if not fb_response.startswith("Error") and "Rate Limit hit" not in fb_response:
             response = f"{fb_response}\n\n*(Note: {model_name} was busy; {fallback_model} stepped in to answer.)*"
@@ -1185,6 +1186,27 @@ async def chat(client, user_message, progress_token=None, model_override=None, m
             add_message(CURRENT_SESSION, "assistant", response)
 
     return response, usage, latency
+
+def _detect_model_type(model_name):
+    """The provider route for a model name (also the opt-in rate-limit fallback's route)."""
+    ml = model_name.lower()
+    if model_name in DO_MODELS:
+        return "digitalocean"
+    if model_name in PUTER_MODELS:
+        return "puter"
+    if "gemini" in ml:
+        return "google"
+    if _is_claude(model_name):
+        return "foundry"
+    if model_name in BEDROCK_MODELS or "claude" in ml or "anthropic" in ml or "nova" in ml or "llama4" in ml or "palmyra" in ml:
+        return "bedrock"
+    # Responses API models (codex, deep-research, pro reasoning)
+    if any(p in ml for p in ("codex", "deep-research", "gpt-5.4-pro", "gpt-5.4")):
+        return "codex"
+    if any(p in ml for p in ("gpt", "o1", "o3", "o4")):
+        return "deployed"
+    return "serverless"
+
 
 async def multi_chat(client, user_message, models=None, progress_token=None):
     """Dispatch message to multiple models concurrently and return results as they arrive."""
@@ -1245,24 +1267,6 @@ async def multi_chat(client, user_message, models=None, progress_token=None):
                 elapsed_ms = (time.perf_counter() - t0) * 1000
                 asyncio.create_task(_send_progress(progress_token, ticker_pct / 100, f"⚡ {models_done}/{n} done ({elapsed_ms:.0f}ms)"))
 
-    def _detect_model_type(model_name):
-        ml = model_name.lower()
-        if model_name in DO_MODELS:
-            return "digitalocean"
-        if model_name in PUTER_MODELS:
-            return "puter"
-        if "gemini" in ml:
-            return "google"
-        if _is_claude(model_name):
-            return "foundry"
-        if model_name in BEDROCK_MODELS or "claude" in ml or "anthropic" in ml or "nova" in ml or "llama4" in ml or "palmyra" in ml:
-            return "bedrock"
-        # Responses API models (codex, deep-research, pro reasoning)
-        if any(p in ml for p in ("codex", "deep-research", "gpt-5.4-pro", "gpt-5.4")):
-            return "codex"
-        if any(p in ml for p in ("gpt", "o1", "o3", "o4")):
-            return "deployed"
-        return "serverless"
 
     for m in models:
         m_type = _detect_model_type(m)
@@ -1470,8 +1474,8 @@ TOOLS = [
     },
     {
         "name": "scan",
-        "description": "Scan all models and show availability matrix with deployed/available status and latency.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Scan all models and show availability. Lists what the CLIs discover; with probe=true it also sends one short billed request to every catalogued model and shows status and latency.",
+        "inputSchema": {"type": "object", "properties": {"probe": {"type": "boolean", "default": False}}},
     },
 ]
 
@@ -1606,7 +1610,7 @@ async def _run_tool(client, req_id, tool_name, args, progress_token):
         await _write_response(_result(req_id, res))
 
     elif tool_name == "scan":
-        res = await _handle_scan(client, progress_token)
+        res = await _handle_scan(client, progress_token, probe=args.get("probe") is True)   # only a real true (r1.1)
         await _write_response(_result(req_id, res))
 
     else:
@@ -1718,7 +1722,7 @@ def _handle_configure(args):
 
 
 async def _handle_models(client, args, progress_token):
-    do_test = args.get("test", False)
+    do_test = args.get("test") is True   # a billed probe per model only on a real true; "false" is truthy (r1.1)
     api_key = CONFIG.get("api_key", "")
     endpoint = CONFIG.get("endpoint", "")
     if not api_key or not endpoint: return "Error: api_key and endpoint required."
@@ -1766,7 +1770,9 @@ async def _handle_models(client, args, progress_token):
                 sections[section].append(f"  {name}: {status}")
             else:
                 text, _, latency = result
-                if text.startswith("Error"):
+                if text.startswith("Skipped"):
+                    status = "skipped (Claude runs on Foundry only)"
+                elif text.startswith("Error"):
                     # For deployed models, 404 means not deployed yet
                     if section == "Azure Deployed" and "404" in text:
                         status = "can deploy"
@@ -1815,7 +1821,53 @@ async def _handle_models(client, args, progress_token):
     return "\n".join(lines)
 
 
+def _opt_in(config_key, env_key):
+    """True only when the operator turned it on: config `config_key` true, or env `env_key` set to 1/true/yes."""
+    if CONFIG.get(config_key) is True:
+        return True
+    return os.environ.get(env_key, "").strip().lower() in ("1", "true", "yes")
+
+
+def _start_warmup(client):
+    """Schedule the 1-token warm-up completion, only when the operator opted in (note 1). Returns the task or None."""
+    if not _warmup_enabled():
+        return None
+    api_key, endpoint = CONFIG.get("api_key", ""), CONFIG.get("endpoint", "")
+    if not (api_key and endpoint):
+        return None
+
+    async def _warmup():
+        try:
+            await client.post(
+                f"{endpoint}/openai/deployments/{CONFIG.get('deployment', '')}/chat/completions?api-version=2024-12-01-preview",
+                json={"messages": [{"role": "user", "content": "warmup"}], "max_completion_tokens": 1},
+                headers={"api-key": api_key},
+                timeout=10.0,
+            )
+        except Exception:
+            pass
+    return asyncio.create_task(_warmup())
+
+
+def _warmup_enabled():
+    """The startup warm-up is a billed 1-token completion on every server start (BACKENDS.md note 1): off unless asked."""
+    return _opt_in("warmup", "CCA_WARMUP")
+
+
+def _rate_limit_fallback():
+    """The model to retry on after a 429, or None. A second paid call is never automatic (note 3): config
+    `rate_limit_fallback` or env CCA_RATE_LIMIT_FALLBACK names it."""
+    v = CONFIG.get("rate_limit_fallback") or os.environ.get("CCA_RATE_LIMIT_FALLBACK", "")
+    return v.strip() or None if isinstance(v, str) else None
+
+
+# probes never send Claude anywhere but Foundry (note 4): these probe paths call the vendor directly
+_NO_CLAUDE_PROBE = ("bedrock", "digitalocean", "puter")
+
+
 async def _test_model(client, name, mtype, endpoint_override=None, api_key_override=None):
+    if mtype in _NO_CLAUDE_PROBE and _is_claude(name):
+        return "Skipped: Claude runs on Foundry only", {}, 0
     try:
         if mtype == "bedrock":
             messages = [{"role": "user", "content": "hi"}]
@@ -1872,7 +1924,7 @@ async def _test_model(client, name, mtype, endpoint_override=None, api_key_overr
         return f"Error: {e}", {}, 0
 
 
-async def _handle_scan(client, progress_token):
+async def _handle_scan(client, progress_token, probe=False):
     """Scan all models across all configured Azure endpoints and other providers.
 
     Uses CLI tools (az, aws, gcloud) for dynamic discovery when available,
@@ -1960,6 +2012,26 @@ async def _handle_scan(client, progress_token):
     if progress_token:
         await _send_progress(progress_token, 0.1, "Testing models...")
 
+    # Without probe=true nothing is called: discovery above uses free listing CLIs only (BACKENDS.md note 2)
+    if not probe:
+        named = []
+        for mdl in sorted(all_deployed):
+            named.append(f"  {mdl} (deployed on {_endpoint_resource_name(all_deployed[mdl]['endpoint'])})")
+        named.append("  serverless catalogue: " + ", ".join(AZURE_SERVERLESS))
+        if has_google:
+            named.append("  Google catalogue: " + ", ".join(GOOGLE_MODELS))
+        if has_aws:
+            named.append("  Bedrock catalogue: " + ", ".join(BEDROCK_MODELS))
+        if has_do:
+            named.append("  DigitalOcean catalogue: " + ", ".join(DO_MODELS))
+        return "\n".join(cli_info + named + [
+            f"Discovered {len(all_deployed)} deployed Azure model(s); catalogue: {len(AZURE_SERVERLESS)} serverless"
+            + (f", {len(GOOGLE_MODELS)} Google" if has_google else "")
+            + (f", {len(BEDROCK_MODELS)} Bedrock" if has_aws else "")
+            + (f", {len(DO_MODELS)} DigitalOcean" if has_do else "") + ".",
+            "Probes off: no model was called. scan(probe=true) sends one short billed request per catalogued model.",
+        ])
+
     # ── Build test tasks ──
     all_tests = []
     model_info = []  # (name, type, section, is_deployed, resource_name)
@@ -2040,7 +2112,9 @@ async def _handle_scan(client, progress_token):
                 counts["fail"] += 1
         else:
             text, _, latency = result
-            if text.startswith("Error"):
+            if text.startswith("Skipped"):
+                status = "skipped (Claude runs on Foundry only)"
+            elif text.startswith("Error"):
                 if section == "Azure OpenAI" and ("404" in text or "not found" in text.lower()):
                     status = "can deploy"
                     counts["deploy"] += 1
@@ -2117,21 +2191,7 @@ async def main():
     timeout = httpx.Timeout(60.0, connect=10.0)
 
     async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
-        # Pre-warm TLS connection to Azure in background (don't block MCP handshake)
-        async def _warmup():
-            api_key = CONFIG.get("api_key", "")
-            endpoint = CONFIG.get("endpoint", "")
-            if api_key and endpoint:
-                try:
-                    await client.post(
-                        f"{endpoint}/openai/deployments/{CONFIG.get('deployment', '')}/chat/completions?api-version=2024-12-01-preview",
-                        json={"messages": [{"role": "user", "content": "warmup"}], "max_completion_tokens": 1},
-                        headers={"api-key": api_key},
-                        timeout=10.0,
-                    )
-                except Exception:
-                    pass
-        asyncio.create_task(_warmup())
+        _start_warmup(client)   # off unless asked: a billed call per server start (note 1)
 
         while True:
             line = await reader.readline()
