@@ -1492,7 +1492,9 @@ TOOLS = [
 # "dry_run": true (the JSON value true only) and answers what it would do. It calls no model and changes nothing:
 # no config write, no history or session row, no cache change, no session switch.
 MUTATING_TOOLS = ("chat", "multi_chat", "configure", "reset", "clear_cache",
-                  "create_session", "switch_session", "delete_session")
+                  "create_session", "switch_session", "delete_session",
+                  # change no state, but test=true / probe=true send one short BILLED request per model
+                  "models", "scan")
 for _tool in TOOLS:
     if _tool["name"] in MUTATING_TOOLS:
         _tool["inputSchema"].setdefault("properties", {})["dry_run"] = {
@@ -1512,6 +1514,13 @@ def _dry_run_preview(tool_name, args):
     """What a MUTATING_TOOLS call would do, as text, computed with reads only (MUTATING_TOOLS comment above).
     Validation errors are the real call's own words, so a dry run previews them too."""
     import copy
+    if tool_name in ("models", "scan"):
+        billed = args.get("test" if tool_name == "models" else "probe") is True
+        if not billed:
+            return (f"DRY RUN: {tool_name} without {'test' if tool_name == 'models' else 'probe'}=true only lists "
+                    "models: no billed request and no state change. Run it without dry_run to see the list.")
+        return (f"DRY RUN: {tool_name} would list the catalogued models and then send one short BILLED request to "
+                "every one of them. Neither the listing nor any request was made.")
     if tool_name in ("chat", "multi_chat"):
         message = args.get("message", "")
         if not message:

@@ -130,6 +130,16 @@ def test_only_the_json_true_is_a_dry_run(env, flag):
     assert "DRY RUN" not in text and db_state()[1] == 1   # default's 2 messages gone, work's 1 left
 
 
+@pytest.mark.parametrize("tool,flag", [("models", "test"), ("scan", "probe")])
+def test_billed_probes_are_previewed_not_sent(env, monkeypatch, tool, flag):
+    called = []
+    monkeypatch.setattr(M, "_handle_models", lambda *a, **k: called.append("models"))
+    monkeypatch.setattr(M, "_handle_scan", lambda *a, **k: called.append("scan"))
+    assert "BILLED request" in run(env, tool, {flag: True, "dry_run": True})
+    assert "no billed request" in run(env, tool, {"dry_run": True})
+    assert not called
+
+
 def test_the_real_tools_still_change_state(env):
     run(env, "create_session", {"name": "made"})
     assert "made" in db_state()[0]
