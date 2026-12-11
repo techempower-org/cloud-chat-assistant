@@ -1134,6 +1134,23 @@ async def call_llm(client: httpx.AsyncClient, messages, progress_token=None, mod
 
 # ── Conversation management ─────────────────────────────────────────────────
 
+def _chat_messages(user_message, history):
+    """The message list chat() sends: the system prompt, the session history, the new user message."""
+    messages = []
+    sys_prompt = CONFIG.get("system_prompt", "")
+    if sys_prompt:
+        messages.append({"role": "system", "content": sys_prompt})
+    messages.extend(history)
+    messages.append({"role": "user", "content": user_message})
+    return messages
+
+
+def _chat_cache_key(model_name, messages):
+    """The response-cache key: the model and a hash of the messages (avoids serializing the whole history)."""
+    msg_hash = hashlib.md5(json.dumps(messages, separators=(',', ':')).encode()).hexdigest()
+    return f"{model_name}:{msg_hash}"
+
+
 async def chat(client, user_message, progress_token=None, model_override=None, model_type_override=None, cached_history=None):
     """Send a message, get a response, maintain history, use cache, and fallback on rate limits."""
     global _cache, CURRENT_SESSION
@@ -1141,17 +1158,9 @@ async def chat(client, user_message, progress_token=None, model_override=None, m
     # Load history from DB (or use cached if provided by multi_chat)
     history = cached_history if cached_history is not None else get_history(CURRENT_SESSION)
 
-    messages = []
-    sys_prompt = CONFIG.get("system_prompt", "")
-    if sys_prompt:
-        messages.append({"role": "system", "content": sys_prompt})
-    messages.extend(history)
-    messages.append({"role": "user", "content": user_message})
-
-    # Generate cache key using hash (avoids serializing entire history)
+    messages = _chat_messages(user_message, history)
     model_name = model_override if model_override else CONFIG.get("model", "")
-    msg_hash = hashlib.md5(json.dumps(messages, separators=(',', ':')).encode()).hexdigest()
-    cache_key = f"{model_name}:{msg_hash}"
+    cache_key = _chat_cache_key(model_name, messages)
 
     if cache_key in _cache:
         cached_resp, usage, latency = _cache[cache_key]
@@ -1479,6 +1488,120 @@ TOOLS = [
     },
 ]
 
+# lexicon#54 no_dry_run (cloud-chat-assistant#3): every tool that sends a model call or changes state takes
+# "dry_run": true (the JSON value true only) and answers what it would do. It calls no model and changes nothing:
+# no config write, no history or session row, no cache change, no session switch.
+MUTATING_TOOLS = ("chat", "multi_chat", "configure", "reset", "clear_cache",
+                  "create_session", "switch_session", "delete_session",
+                  # change no state, but test=true / probe=true send one short BILLED request per model
+                  "models", "scan")
+for _tool in TOOLS:
+    if _tool["name"] in MUTATING_TOOLS:
+        _tool["inputSchema"].setdefault("properties", {})["dry_run"] = {
+            "type": "boolean", "default": False,
+            "description": "true: say what this would do; call no model and change nothing."}
+
+
+def _ro_connect():
+    """The session store opened READ-ONLY (xreview r1 on #6): sqlite3.connect() would create a missing file, so a
+    dry run opens it with mode=ro and a missing store raises instead of appearing."""
+    from urllib.parse import quote
+    return sqlite3.connect(f"file:{quote(os.path.abspath(DB_PATH))}?mode=ro", uri=True)
+
+
+def _session_exists(name):
+    try:
+        with _ro_connect() as conn:
+            return conn.execute("SELECT 1 FROM sessions WHERE name = ?", (name,)).fetchone() is not None
+    except Exception:
+        return None
+
+
+def _history_ro(session_name):
+    """get_history()'s rows through the read-only connection; [] when the store cannot be read (as get_history)."""
+    try:
+        with _ro_connect() as conn:
+            cursor = conn.execute(
+                "SELECT role, content FROM messages WHERE session_name = ? ORDER BY id ASC", (session_name,))
+            return [{"role": r, "content": c} for r, c in cursor.fetchall()]
+    except Exception:
+        return []
+
+
+def _dry_run_preview(tool_name, args):
+    """What a MUTATING_TOOLS call would do, as text, computed with reads only (MUTATING_TOOLS comment above).
+    Validation errors are the real call's own words, so a dry run previews them too."""
+    import copy
+    if tool_name in ("models", "scan"):
+        billed = args.get("test" if tool_name == "models" else "probe") is True
+        if not billed:
+            return (f"DRY RUN: {tool_name} without {'test' if tool_name == 'models' else 'probe'}=true only lists "
+                    "models: no billed request and no state change. Run it without dry_run to see the list.")
+        return (f"DRY RUN: {tool_name} would list the catalogued models and then send one short BILLED request to "
+                "every one of them. Neither the listing nor any request was made.")
+    if tool_name in ("chat", "multi_chat"):
+        message = args.get("message", "")
+        if not message:
+            return "Error: 'message' is required."
+        history = _history_ro(CURRENT_SESSION)
+        msgs = _chat_messages(message, history)
+        # (override, effective model) per chat() call, exactly as the real path makes them (xreview r1/r2 on #6):
+        # chat passes no override; multi_chat passes each entry of its list (or the defaults) as the override,
+        # duplicates included. chat() uses the configured model for a falsy override, and only a falsy override can
+        # take its rate-limit fallback.
+        if tool_name == "chat":
+            overrides = [None]
+        else:
+            overrides = list(args.get("models") or CONFIG.get("default_models", DEFAULTS["default_models"]))
+        entries = [(o, o if o else CONFIG.get("model", "")) for o in overrides]
+        models = [eff for _o, eff in entries]
+        cached = [eff for _o, eff in entries if _chat_cache_key(eff, msgs) in _cache]
+        missed = [(o, eff) for o, eff in entries if _chat_cache_key(eff, msgs) not in _cache]
+        calls = [eff for _o, eff in missed]
+        line = (f"DRY RUN: {tool_name} would send 1 message ({len(message)} chars) in session '{CURRENT_SESSION}' "
+                f"with {len(history)} earlier message(s) to {len(models)} model(s): {', '.join(models) or '(none)'}. ")
+        line += (f"{len(calls)} model call(s) ({', '.join(calls)})" if calls else "No model call") + "; "
+        line += (f"{len(cached)} answered from the response cache." if cached else "none answered from the cache.")
+        fallback = _rate_limit_fallback()
+        eligible = sum(1 for o, _eff in missed if not o)
+        if fallback and eligible:
+            line += (f" A rate-limited answer would add one call to '{fallback}'"
+                     + (f" (up to {eligible})." if eligible > 1 else "."))
+        if tool_name == "multi_chat":
+            line += f" Timeout {CONFIG.get('multi_chat_timeout', DEFAULTS['multi_chat_timeout'])} s per model."
+        return line + " Nothing was sent."
+    if tool_name == "configure":
+        updated = _configure_apply(args, copy.deepcopy(CONFIG))
+        if not updated:
+            return "DRY RUN: configure would change nothing (no settable key given); it would show the settings."
+        return "DRY RUN: configure would update: " + ", ".join(updated) + ", then save the config file. Nothing was changed."
+    if tool_name == "reset":
+        n = len(_history_ro(CURRENT_SESSION))
+        return f"DRY RUN: reset would delete {n} message(s) of session '{CURRENT_SESSION}'. Nothing was deleted."
+    if tool_name == "clear_cache":
+        return f"DRY RUN: clear_cache would remove {len(_cache)} cached response(s). Nothing was removed."
+    name = args.get("name", "").strip()
+    if not name:
+        return "Error: 'name' is required."
+    exists = _session_exists(name)
+    if exists is None:
+        return f"Error: the session store could not be read; {tool_name} not previewed."
+    if tool_name == "create_session":
+        if exists:
+            return f"Error: Session '{name}' already exists."
+        return f"DRY RUN: create_session would create session '{name}'. Nothing was created."
+    if tool_name == "switch_session":
+        if not exists:
+            return f"Error: Session '{name}' does not exist."
+        return f"DRY RUN: switch_session would switch from '{CURRENT_SESSION}' to '{name}'. Still on '{CURRENT_SESSION}'."
+    if name == "default":
+        return "Error: Cannot delete the 'default' session."
+    if not exists:
+        return f"DRY RUN: delete_session would find no session '{name}'; nothing to delete."
+    n = len(_history_ro(name))
+    tail = " and switch the current session to 'default'" if CURRENT_SESSION == name else ""
+    return f"DRY RUN: delete_session would delete session '{name}' and its {n} message(s){tail}. Nothing was deleted."
+
 
 async def handle_request(client, req):
     method = req.get("method")
@@ -1505,6 +1628,9 @@ async def handle_request(client, req):
 
 async def _run_tool(client, req_id, tool_name, args, progress_token):
     global CURRENT_SESSION, _model_status
+    if tool_name in MUTATING_TOOLS and isinstance(args, dict) and args.get("dry_run") is True:
+        await _write_response(_result(req_id, _dry_run_preview(tool_name, args)))
+        return
     if tool_name == "chat":
         message = args.get("message", "")
         if not message:
@@ -1627,8 +1753,7 @@ def _result(req_id, text):
     }
 
 
-def _handle_configure(args):
-    settable = {
+_CONFIGURE_SETTABLE = {
         "api_key", "endpoint", "deployment", "model", "model_type",
         "max_completion_tokens", "temperature", "system_prompt",
         "conversation_max_turns", "voice", "default_models", "multi_chat_timeout", "reasoning_effort",
@@ -1636,32 +1761,43 @@ def _handle_configure(args):
         "aws_access_key", "aws_secret_key", "aws_region",
         "do_api_key", "puter_api_key", "azure_endpoints",
     }
+
+
+def _configure_apply(args, target):
+    """Apply the settable keys of args to `target` (CONFIG, or a copy for a dry run). Returns the display
+    list (secrets shown as ***last4). Saves nothing."""
+    settable = _CONFIGURE_SETTABLE
     updated = []
     for k, v in args.items():
         if k not in settable: continue
-        if k in ("api_key", "google_api_key", "aws_access_key", "aws_secret_key", "do_api_key", "puter_api_key"): CONFIG[k] = str(v)
-        elif k == "endpoint": CONFIG[k] = str(v).rstrip("/")
-        elif k in ("deployment", "model", "model_type", "system_prompt", "voice", "google_project", "google_region", "aws_region", "reasoning_effort"): CONFIG[k] = str(v)
-        elif k == "max_completion_tokens": CONFIG[k] = max(1, min(int(v), 128000))
-        elif k == "temperature": CONFIG[k] = max(0.0, min(float(v), 2.0))
-        elif k == "conversation_max_turns": CONFIG[k] = max(1, min(int(v), 500))
-        elif k == "default_models": CONFIG[k] = list(v) if isinstance(v, list) else [str(v)]
-        elif k == "multi_chat_timeout": CONFIG[k] = max(1, min(int(v), 120))
+        if k in ("api_key", "google_api_key", "aws_access_key", "aws_secret_key", "do_api_key", "puter_api_key"): target[k] = str(v)
+        elif k == "endpoint": target[k] = str(v).rstrip("/")
+        elif k in ("deployment", "model", "model_type", "system_prompt", "voice", "google_project", "google_region", "aws_region", "reasoning_effort"): target[k] = str(v)
+        elif k == "max_completion_tokens": target[k] = max(1, min(int(v), 128000))
+        elif k == "temperature": target[k] = max(0.0, min(float(v), 2.0))
+        elif k == "conversation_max_turns": target[k] = max(1, min(int(v), 500))
+        elif k == "default_models": target[k] = list(v) if isinstance(v, list) else [str(v)]
+        elif k == "multi_chat_timeout": target[k] = max(1, min(int(v), 120))
         elif k == "azure_endpoints":
             # Validate and normalize endpoint entries
             eps = []
             for entry in (v if isinstance(v, list) else []):
                 if isinstance(entry, dict) and entry.get("endpoint") and entry.get("api_key"):
                     eps.append({"endpoint": str(entry["endpoint"]).rstrip("/"), "api_key": str(entry["api_key"])})
-            CONFIG[k] = eps
-        else: CONFIG[k] = v
+            target[k] = eps
+        else: target[k] = v
         if k == "azure_endpoints":
-            updated.append(f"azure_endpoints=[{len(CONFIG[k])} endpoint(s)]")
+            updated.append(f"azure_endpoints=[{len(target[k])} endpoint(s)]")
         elif k not in ("api_key", "google_api_key", "aws_access_key", "aws_secret_key", "do_api_key", "puter_api_key"):
-            updated.append(f"{k}={CONFIG[k]}")
+            updated.append(f"{k}={target[k]}")
         else:
             updated.append(f"{k}=***{str(v)[-4:]}")
 
+    return updated
+
+
+def _handle_configure(args):
+    updated = _configure_apply(args, CONFIG)
     if updated:
         save_config()
         return "Updated: " + ", ".join(updated)
