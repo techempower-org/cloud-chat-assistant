@@ -154,6 +154,22 @@ def test_multi_chat_preview_matches_the_real_dispatch(env):
     assert "3 model(s): m-main, x, x" in text and "3 model call(s)" in text
 
 
+def test_the_fallback_is_previewed_only_where_chat_would_take_it(env, monkeypatch):
+    # xreview r2 on #6: an EMPTY multi_chat entry reaches chat() as a falsy override, so it can take the
+    # rate-limit fallback; a named entry cannot. A cached entry makes no call, so no fallback either.
+    monkeypatch.setattr(M, "_rate_limit_fallback", lambda: "m-fb")
+    msgs = M._chat_messages("ping", [])
+    text = run(env, "multi_chat", {"message": "ping", "models": ["x", "y"], "dry_run": True})
+    assert "m-fb" not in text                                   # named overrides: no fallback
+    text = run(env, "multi_chat", {"message": "ping", "models": ["", "x"], "dry_run": True})
+    assert "2 model call(s) (m-main, x)" in text and "one call to 'm-fb'." in text
+    text = run(env, "multi_chat", {"message": "ping", "models": ["", "", "x"], "dry_run": True})
+    assert "one call to 'm-fb' (up to 2)." in text
+    M._cache[M._chat_cache_key("m-main", msgs)] = ("cached", {}, 0.1)  # the empty entry's effective model is cached
+    text = run(env, "multi_chat", {"message": "ping", "models": ["", "x"], "dry_run": True})
+    assert "1 model call(s) (x)" in text and "1 answered" in text and "m-fb" not in text
+
+
 @pytest.mark.parametrize("tool,flag", [("models", "test"), ("scan", "probe")])
 def test_billed_probes_are_previewed_not_sent(env, monkeypatch, tool, flag):
     called = []

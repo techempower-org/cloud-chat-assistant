@@ -1545,22 +1545,28 @@ def _dry_run_preview(tool_name, args):
             return "Error: 'message' is required."
         history = _history_ro(CURRENT_SESSION)
         msgs = _chat_messages(message, history)
+        # (override, effective model) per chat() call, exactly as the real path makes them (xreview r1/r2 on #6):
+        # chat passes no override; multi_chat passes each entry of its list (or the defaults) as the override,
+        # duplicates included. chat() uses the configured model for a falsy override, and only a falsy override can
+        # take its rate-limit fallback.
         if tool_name == "chat":
-            models = [CONFIG.get("model", "")]
+            overrides = [None]
         else:
-            # as multi_chat: the given list, else the defaults; each entry is one chat() call (duplicates too),
-            # and chat() turns an empty override into the configured model (xreview r1 on #6)
-            models = args.get("models") or CONFIG.get("default_models", DEFAULTS["default_models"])
-            models = [m if m else CONFIG.get("model", "") for m in models]
-        cached = [m for m in models if _chat_cache_key(m, msgs) in _cache]
-        calls = [m for m in models if m not in cached]
+            overrides = list(args.get("models") or CONFIG.get("default_models", DEFAULTS["default_models"]))
+        entries = [(o, o if o else CONFIG.get("model", "")) for o in overrides]
+        models = [eff for _o, eff in entries]
+        cached = [eff for _o, eff in entries if _chat_cache_key(eff, msgs) in _cache]
+        missed = [(o, eff) for o, eff in entries if _chat_cache_key(eff, msgs) not in _cache]
+        calls = [eff for _o, eff in missed]
         line = (f"DRY RUN: {tool_name} would send 1 message ({len(message)} chars) in session '{CURRENT_SESSION}' "
                 f"with {len(history)} earlier message(s) to {len(models)} model(s): {', '.join(models) or '(none)'}. ")
         line += (f"{len(calls)} model call(s) ({', '.join(calls)})" if calls else "No model call") + "; "
         line += (f"{len(cached)} answered from the response cache." if cached else "none answered from the cache.")
         fallback = _rate_limit_fallback()
-        if tool_name == "chat" and calls and fallback:
-            line += f" A rate-limited answer would add one call to '{fallback}'."
+        eligible = sum(1 for o, _eff in missed if not o)
+        if fallback and eligible:
+            line += (f" A rate-limited answer would add one call to '{fallback}'"
+                     + (f" (up to {eligible})." if eligible > 1 else "."))
         if tool_name == "multi_chat":
             line += f" Timeout {CONFIG.get('multi_chat_timeout', DEFAULTS['multi_chat_timeout'])} s per model."
         return line + " Nothing was sent."
