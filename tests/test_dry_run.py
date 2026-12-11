@@ -130,6 +130,30 @@ def test_only_the_json_true_is_a_dry_run(env, flag):
     assert "DRY RUN" not in text and db_state()[1] == 1   # default's 2 messages gone, work's 1 left
 
 
+@pytest.mark.parametrize("tool,args", [
+    ("create_session", {"name": "x"}), ("switch_session", {"name": "x"}), ("delete_session", {"name": "x"}),
+    ("reset", {}), ("chat", {"message": "m"}),
+])
+def test_a_missing_store_stays_missing(env, tmp_path, monkeypatch, tool, args):
+    # xreview r1 on #6: a plain sqlite3.connect would create the file; the dry run opens it read-only
+    gone = tmp_path / "absent" / "sessions.db"
+    gone.parent.mkdir()               # the directory exists, so a plain connect WOULD create the file
+    monkeypatch.setattr(M, "DB_PATH", str(gone))
+    run(env, tool, dict(args, dry_run=True))
+    assert not gone.exists()
+
+
+def test_multi_chat_preview_matches_the_real_dispatch(env):
+    # parity with multi_chat: defaults when no list, one call per entry (duplicates too), an empty name is the
+    # configured model (chat's own fallback), cache hits counted per entry
+    msgs = M._chat_messages("ping", [])
+    M._cache[M._chat_cache_key("m-b", msgs)] = ("cached", {}, 0.1)
+    text = run(env, "multi_chat", {"message": "ping", "dry_run": True})
+    assert "3 model(s): m-a, m-b, m-c" in text and "2 model call(s) (m-a, m-c)" in text and "1 answered" in text
+    text = run(env, "multi_chat", {"message": "ping", "models": ["", "x", "x"], "dry_run": True})
+    assert "3 model(s): m-main, x, x" in text and "3 model call(s)" in text
+
+
 @pytest.mark.parametrize("tool,flag", [("models", "test"), ("scan", "probe")])
 def test_billed_probes_are_previewed_not_sent(env, monkeypatch, tool, flag):
     called = []

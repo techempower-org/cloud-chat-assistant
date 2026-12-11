@@ -1502,12 +1502,30 @@ for _tool in TOOLS:
             "description": "true: say what this would do; call no model and change nothing."}
 
 
+def _ro_connect():
+    """The session store opened READ-ONLY (xreview r1 on #6): sqlite3.connect() would create a missing file, so a
+    dry run opens it with mode=ro and a missing store raises instead of appearing."""
+    from urllib.parse import quote
+    return sqlite3.connect(f"file:{quote(os.path.abspath(DB_PATH))}?mode=ro", uri=True)
+
+
 def _session_exists(name):
     try:
-        with sqlite3.connect(DB_PATH) as conn:
+        with _ro_connect() as conn:
             return conn.execute("SELECT 1 FROM sessions WHERE name = ?", (name,)).fetchone() is not None
     except Exception:
         return None
+
+
+def _history_ro(session_name):
+    """get_history()'s rows through the read-only connection; [] when the store cannot be read (as get_history)."""
+    try:
+        with _ro_connect() as conn:
+            cursor = conn.execute(
+                "SELECT role, content FROM messages WHERE session_name = ? ORDER BY id ASC", (session_name,))
+            return [{"role": r, "content": c} for r, c in cursor.fetchall()]
+    except Exception:
+        return []
 
 
 def _dry_run_preview(tool_name, args):
@@ -1525,12 +1543,15 @@ def _dry_run_preview(tool_name, args):
         message = args.get("message", "")
         if not message:
             return "Error: 'message' is required."
-        history = get_history(CURRENT_SESSION)
+        history = _history_ro(CURRENT_SESSION)
         msgs = _chat_messages(message, history)
         if tool_name == "chat":
             models = [CONFIG.get("model", "")]
         else:
+            # as multi_chat: the given list, else the defaults; each entry is one chat() call (duplicates too),
+            # and chat() turns an empty override into the configured model (xreview r1 on #6)
             models = args.get("models") or CONFIG.get("default_models", DEFAULTS["default_models"])
+            models = [m if m else CONFIG.get("model", "") for m in models]
         cached = [m for m in models if _chat_cache_key(m, msgs) in _cache]
         calls = [m for m in models if m not in cached]
         line = (f"DRY RUN: {tool_name} would send 1 message ({len(message)} chars) in session '{CURRENT_SESSION}' "
@@ -1549,7 +1570,7 @@ def _dry_run_preview(tool_name, args):
             return "DRY RUN: configure would change nothing (no settable key given); it would show the settings."
         return "DRY RUN: configure would update: " + ", ".join(updated) + ", then save the config file. Nothing was changed."
     if tool_name == "reset":
-        n = len(get_history(CURRENT_SESSION))
+        n = len(_history_ro(CURRENT_SESSION))
         return f"DRY RUN: reset would delete {n} message(s) of session '{CURRENT_SESSION}'. Nothing was deleted."
     if tool_name == "clear_cache":
         return f"DRY RUN: clear_cache would remove {len(_cache)} cached response(s). Nothing was removed."
@@ -1571,7 +1592,7 @@ def _dry_run_preview(tool_name, args):
         return "Error: Cannot delete the 'default' session."
     if not exists:
         return f"DRY RUN: delete_session would find no session '{name}'; nothing to delete."
-    n = len(get_history(name))
+    n = len(_history_ro(name))
     tail = " and switch the current session to 'default'" if CURRENT_SESSION == name else ""
     return f"DRY RUN: delete_session would delete session '{name}' and its {n} message(s){tail}. Nothing was deleted."
 
