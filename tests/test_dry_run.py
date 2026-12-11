@@ -1,0 +1,137 @@
+"""Every tool that calls a model or changes state takes "dry_run": true and changes nothing (cloud-chat-assistant#3,
+lexicon#54 no_dry_run). Nothing here reaches a network: the client records any request, and the session store is a
+temporary SQLite file."""
+import asyncio
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import mcp_cloud_chat as M  # noqa: E402
+
+
+class RecordingClient:
+    def __init__(self):
+        self.posts = []
+
+    async def post(self, *a, **k):
+        self.posts.append((a, k))
+        raise AssertionError("a dry run sent a request")
+
+
+@pytest.fixture(autouse=True)
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(M, "DB_PATH", str(tmp_path / "sessions.db"))
+    M.init_db()
+    monkeypatch.setattr(M, "CONFIG", {"model": "m-main", "default_models": ["m-a", "m-b", "m-c"]})
+    monkeypatch.setattr(M, "_cache", {})
+    monkeypatch.setattr(M, "CURRENT_SESSION", "default")
+    monkeypatch.delenv("CCA_RATE_LIMIT_FALLBACK", raising=False)
+    saves = []
+    monkeypatch.setattr(M, "save_config", lambda *a, **k: saves.append(1))
+    out = []
+
+    async def capture(resp):
+        out.append(resp)
+    monkeypatch.setattr(M, "_write_response", capture)
+    return {"saves": saves, "out": out}
+
+
+def run(env, name, args):
+    client = RecordingClient()
+    env["out"].clear()
+    asyncio.run(M._run_tool(client, 1, name, args, None))
+    assert not client.posts
+    resp = env["out"][-1]
+    return resp["result"]["content"][0]["text"] if "result" in resp else resp
+
+
+def db_state():
+    with sqlite3.connect(M.DB_PATH) as c:
+        return (sorted(r[0] for r in c.execute("SELECT name FROM sessions")),
+                c.execute("SELECT count(*) FROM messages").fetchone()[0])
+
+
+def seed():
+    with sqlite3.connect(M.DB_PATH) as c:
+        c.execute("INSERT INTO sessions (name) VALUES ('work')")
+        for s, role, text in (("default", "user", "hi"), ("default", "assistant", "hello"), ("work", "user", "x")):
+            c.execute("INSERT INTO messages (session_name, role, content) VALUES (?, ?, ?)", (s, role, text))
+
+
+def test_every_mutating_tool_declares_dry_run():
+    declared = {t["name"] for t in M.TOOLS if "dry_run" in t["inputSchema"].get("properties", {})}
+    assert declared == set(M.MUTATING_TOOLS)
+
+
+def test_chat_dry_run_calls_no_model_and_writes_no_history(env):
+    seed()
+    before = db_state()
+    text = run(env, "chat", {"message": "ping", "dry_run": True})
+    assert "DRY RUN" in text and "1 model call(s) (m-main)" in text and "2 earlier message(s)" in text
+    assert db_state() == before and env["out"]
+
+
+def test_chat_dry_run_sees_a_cache_hit(env):
+    msgs = M._chat_messages("ping", M.get_history("default"))
+    M._cache[M._chat_cache_key("m-main", msgs)] = ("pong", {}, 0.1)
+    assert "No model call" in run(env, "chat", {"message": "ping", "dry_run": True})
+
+
+def test_chat_dry_run_names_a_rate_limit_fallback(env, monkeypatch):
+    monkeypatch.setattr(M, "_rate_limit_fallback", lambda: "m-fallback")
+    assert "one call to 'm-fallback'" in run(env, "chat", {"message": "ping", "dry_run": True})
+
+
+def test_multi_chat_dry_run_counts_the_calls(env):
+    text = run(env, "multi_chat", {"message": "ping", "models": ["x1", "x2"], "dry_run": True})
+    assert "2 model call(s) (x1, x2)" in text
+    assert "3 model call(s) (m-a, m-b, m-c)" in run(env, "multi_chat", {"message": "ping", "dry_run": True})
+
+
+def test_configure_dry_run_changes_and_saves_nothing(env):
+    before = dict(M.CONFIG)
+    secret = "sk-" + "z" * 20 + "WXYZ"
+    text = run(env, "configure", {"model": "m-new", "api_key": secret, "dry_run": True})
+    assert "would update: " in text and "model=m-new" in text and "api_key=***WXYZ" in text
+    assert secret not in text
+    assert M.CONFIG == before and not env["saves"]
+
+
+def test_reset_and_clear_cache_dry_runs_change_nothing(env):
+    seed()
+    M._cache["k"] = ("v", {}, 0)
+    before = db_state()
+    assert "would delete 2 message(s) of session 'default'" in run(env, "reset", {"dry_run": True})
+    assert "would remove 1 cached response(s)" in run(env, "clear_cache", {"dry_run": True})
+    assert db_state() == before and "k" in M._cache
+
+
+def test_session_dry_runs_change_nothing_and_preview_the_errors(env):
+    seed()
+    before = db_state()
+    assert "would create session 'new'" in run(env, "create_session", {"name": "new", "dry_run": True})
+    assert "already exists" in run(env, "create_session", {"name": "work", "dry_run": True})
+    assert "would switch from 'default' to 'work'" in run(env, "switch_session", {"name": "work", "dry_run": True})
+    assert "does not exist" in run(env, "switch_session", {"name": "nope", "dry_run": True})
+    assert "would delete session 'work' and its 1 message(s)" in run(env, "delete_session", {"name": "work", "dry_run": True})
+    assert "Cannot delete the 'default'" in run(env, "delete_session", {"name": "default", "dry_run": True})
+    assert "'message' is required" in run(env, "chat", {"dry_run": True})
+    assert db_state() == before and M.CURRENT_SESSION == "default"
+
+
+@pytest.mark.parametrize("flag", ["yes", 1, "true"])
+def test_only_the_json_true_is_a_dry_run(env, flag):
+    # positive control: anything but true runs the real tool (here reset, which does clear)
+    seed()
+    text = run(env, "reset", {"dry_run": flag})
+    assert "DRY RUN" not in text and db_state()[1] == 1   # default's 2 messages gone, work's 1 left
+
+
+def test_the_real_tools_still_change_state(env):
+    run(env, "create_session", {"name": "made"})
+    assert "made" in db_state()[0]
+    run(env, "configure", {"model": "m-set"})
+    assert M.CONFIG["model"] == "m-set" and env["saves"]
